@@ -1,0 +1,1022 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Caption System</title>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 日志系统
+        const LOG_LEVEL = {
+            DEBUG: 0,
+            INFO: 1,
+            WARN: 2,
+            ERROR: 3
+        };
+
+        const CURRENT_LOG_LEVEL = LOG_LEVEL.INFO;
+
+        const log = {
+            debug: (...args) => CURRENT_LOG_LEVEL <= LOG_LEVEL.DEBUG && console.log('[DEBUG]', ...args),
+            info: (...args) => CURRENT_LOG_LEVEL <= LOG_LEVEL.INFO && console.log('[INFO]', ...args),
+            warn: (...args) => CURRENT_LOG_LEVEL <= LOG_LEVEL.WARN && console.warn('[WARN]', ...args),
+            error: (...args) => CURRENT_LOG_LEVEL <= LOG_LEVEL.ERROR && console.error('[ERROR]', ...args)
+        };
+
+        // SVG Icons
+        const Mic = ({ size = 16 }) => (
+            <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" x2="12" y1="19" y2="22"/>
+            </svg>
+        );
+
+        const Square = ({ size = 16 }) => (
+            <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>
+            </svg>
+        );
+
+        const Upload = ({ size = 16 }) => (
+            <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" x2="12" y1="3" y2="15"/>
+            </svg>
+        );
+
+        const X = ({ size = 16 }) => (
+            <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M18 6 6 18"/>
+                <path d="m6 6 12 12"/>
+            </svg>
+        );
+
+        const LiveCaptionClient = () => {
+          const [ws, setWs] = useState(null);
+          const [connected, setConnected] = useState(false);
+          const [recording, setRecording] = useState(false);
+          const audioContextRef = useRef(null);
+          const processorRef = useRef(null);
+          const streamRef = useRef(null);
+
+          const [sessionActive, setSessionActive] = useState(false);
+          const sessionActiveRef = useRef(false);
+          const recordingRef = useRef(false);
+
+          const [canResume, setCanResume] = useState(false);
+          const [resumeSessionId, setResumeSessionId] = useState('');
+          const [speakers, setSpeakers] = useState([]);
+          const [selectedSpeaker, setSelectedSpeaker] = useState('');
+          const [language, setLanguage] = useState('auto');
+
+          const [recordingVoice, setRecordingVoice] = useState(false);
+          const recordingVoiceRef = useRef(false);
+          const [voiceRecordDuration, setVoiceRecordDuration] = useState(0);
+          const voiceRecordIntervalRef = useRef(null);
+          const voiceRecordTimeoutRef = useRef(null);
+          const [voiceSample, setVoiceSample] = useState(null);
+          const voiceSampleBufferRef = useRef([]);
+
+          const [transcripts, setTranscripts] = useState([]);
+          const [summaries, setSummaries] = useState([]);
+
+          const [showSaveDialog, setShowSaveDialog] = useState(false);
+          const [speakerAlias, setSpeakerAlias] = useState('');
+
+          const [banner, setBanner] = useState(null);
+          const bannerTimeoutRef = useRef(null);
+
+          // 新增：Begin Session Modal 相关状态
+          const [showBeginModal, setShowBeginModal] = useState(false);
+          const [modalSummary, setModalSummary] = useState(true);
+          const [modalSpeaker, setModalSpeaker] = useState('');
+          const [modalLanguage, setModalLanguage] = useState('auto');
+          const [modalContext, setModalContext] = useState('');
+
+          const transcriptEndRef = useRef(null);
+          const summaryEndRef = useRef(null);
+          const heartbeatIntervalRef = useRef(null);
+
+          const bannerStyles = {
+            info: 'bg-blue-600 text-white',
+            success: 'bg-green-600 text-white',
+            error: 'bg-red-600 text-white',
+            warning: 'bg-yellow-500 text-gray-900'
+          };
+
+          const showBanner = (message, type = 'info') => {
+            if (bannerTimeoutRef.current) {
+              clearTimeout(bannerTimeoutRef.current);
+            }
+
+            setBanner({ message, type });
+
+            bannerTimeoutRef.current = setTimeout(() => {
+              setBanner(null);
+              bannerTimeoutRef.current = null;
+            }, 5000);
+          };
+
+          useEffect(() => {
+            return () => {
+              if (bannerTimeoutRef.current) {
+                clearTimeout(bannerTimeoutRef.current);
+                bannerTimeoutRef.current = null;
+              }
+            };
+          }, []);
+
+          useEffect(() => {
+            const scheme = (window.location.protocol === 'https:') ? 'wss' : 'ws';
+            const websocket = new WebSocket(`${scheme}://${window.location.host}/ws`);
+            websocket.binaryType = 'arraybuffer';
+
+            websocket.onopen = () => {
+              log.info('WebSocket connected');
+              setConnected(true);
+
+              window.wsDebug = {
+                ws: websocket,
+                getState: () => ({
+                  connected,
+                  sessionActive,
+                  recording,
+                  wsReadyState: websocket.readyState,
+                  wsUrl: websocket.url
+                })
+              };
+
+              const header = JSON.stringify({ type: 'list_speaker' });
+              const headerBytes = new TextEncoder().encode(header);
+              const headerLength = new Uint32Array([headerBytes.length]);
+              const emptyAudio = new Int16Array(0);
+
+              const combinedArray = new Uint8Array(
+                headerLength.byteLength + headerBytes.byteLength + emptyAudio.byteLength
+              );
+
+              combinedArray.set(new Uint8Array(headerLength.buffer), 0);
+              combinedArray.set(headerBytes, headerLength.byteLength);
+              combinedArray.set(new Uint8Array(emptyAudio.buffer), headerLength.byteLength + headerBytes.byteLength);
+
+              websocket.send(combinedArray.buffer);
+              log.info('Initial speaker list requested');
+
+              heartbeatIntervalRef.current = setInterval(() => {
+                sendMessage(websocket, { type: 'pong' });
+              }, 25000);
+            };
+
+            websocket.onmessage = (event) => {
+              const data = JSON.parse(event.data);
+              handleMessage(data);
+            };
+
+            websocket.onclose = () => {
+              log.warn('WebSocket disconnected');
+              setConnected(false);
+
+              if (heartbeatIntervalRef.current) {
+                clearInterval(heartbeatIntervalRef.current);
+                heartbeatIntervalRef.current = null;
+              }
+            };
+
+            websocket.onerror = (error) => {
+              log.error('WebSocket error:', error);
+            };
+
+            setWs(websocket);
+
+            return () => {
+              if (websocket) websocket.close();
+              if (heartbeatIntervalRef.current) {
+                clearInterval(heartbeatIntervalRef.current);
+              }
+              if (voiceRecordIntervalRef.current) {
+                clearInterval(voiceRecordIntervalRef.current);
+              }
+              if (voiceRecordTimeoutRef.current) {
+                clearTimeout(voiceRecordTimeoutRef.current);
+              }
+            };
+          }, []);
+
+          useEffect(() => {
+            sessionActiveRef.current = sessionActive;
+            log.debug('sessionActive changed to:', sessionActive);
+          }, [sessionActive]);
+
+          useEffect(() => {
+            recordingRef.current = recording;
+            log.debug('recording changed to:', recording);
+          }, [recording]);
+
+          useEffect(() => {
+            recordingVoiceRef.current = recordingVoice;
+            log.debug('recordingVoice changed to:', recordingVoice);
+          }, [recordingVoice]);
+
+          useEffect(() => {
+            transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          }, [transcripts]);
+
+          useEffect(() => {
+            summaryEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+          }, [summaries]);
+
+          const handleMessage = (data) => {
+            log.debug('Message received:', data.type);
+
+            if (data.type === 'ping') {
+              return;
+            }
+
+            if (data.type === 'question_hint') {
+              log.info('Question Hint received');
+              setSummaries(prev => [...prev, {
+                type: 'question_hint',
+                content: data.content,
+                timestamp: data.timestamp
+              }]);
+              return;
+            }
+
+            if (data.type === 'session_status') {
+              if (data.has_active_session) {
+                setCanResume(true);
+                setResumeSessionId(data.session_id);
+                log.info('Active session found:', data.session_id);
+              } else {
+                setCanResume(false);
+                setResumeSessionId('');
+              }
+              sendMessage(ws, { type: 'list_speaker' });
+              return;
+            }
+
+            if (data.type === 'transcription') {
+              log.info('Transcription:', data.text?.substring(0, 50));
+              setTranscripts(prev => [...prev, data]);
+            } else if (data.type === 'summary') {
+              log.info('Summary received, index:', data.index);
+              setSummaries(prev => {
+                if (prev.find(s => s.index === data.index)) {
+                  return prev;
+                }
+                return [...prev, data].sort((a, b) => a.index - b.index);
+              });
+            } else if (data.type === 'speaker_list') {
+              log.info('Speaker list received:', data.speakers?.length || 0);
+              setSpeakers(data.speakers || []);
+            } else if (data.type === 'session_response') {
+              log.info('Session response:', data.operation, data.status);
+              if (data.status === 'success') {
+                if (data.operation === 'begin') {
+                  setSessionActive(true);
+                  setCanResume(false);
+                  showBanner(`Session started: ${data.session_id}`, 'success');
+                } else if (data.operation === 'resume') {
+                  setSessionActive(true);
+                  setCanResume(false);
+                  showBanner(`Session resumed: ${data.session_id}, Resent summaries: ${data.resent_summaries}`, 'success');
+                } else if (data.operation === 'end') {
+                  setSessionActive(false);
+                  setCanResume(false);
+                  setResumeSessionId('');
+                  showBanner(`Session ended. Transcripts: ${data.transcript_count}, Summaries: ${data.summary_count}`, 'success');
+                }
+              } else {
+                showBanner(`Session error: ${data.error}`, 'error');
+              }
+            } else if (data.type === 'voiceprint_response') {
+              if (data.status === 'success') {
+                if (data.operation === 'save') {
+                  showBanner(`Speaker saved: ${data.speaker_id}${data.alias ? ` (${data.alias})` : ''}`, 'success');
+                  sendMessage(ws, { type: 'list_speaker' });
+                } else if (data.operation === 'add_sample') {
+                  log.info('Voice sample added, total samples:', data.sample_count);
+                  showBanner(`Voice sample added! Total samples: ${data.sample_count}`, 'success');
+                }
+              } else {
+                log.error('Voiceprint error:', data.error);
+                showBanner(`Voiceprint error: ${data.error}`, 'error');
+              }
+            } else if (data.type === 'error') {
+              log.error('Server error:', data.error);
+              showBanner(`Server error: ${data.error}`, 'error');
+            }
+          };
+
+          const sendMessage = (websocket, message) => {
+            if (websocket && websocket.readyState === WebSocket.OPEN) {
+              const header = JSON.stringify(message);
+              const headerBytes = new TextEncoder().encode(header);
+              const headerLength = new Uint32Array([headerBytes.length]);
+              const emptyAudio = new Int16Array(0);
+
+              const combinedArray = new Uint8Array(
+                headerLength.byteLength + headerBytes.byteLength + emptyAudio.byteLength
+              );
+
+              combinedArray.set(new Uint8Array(headerLength.buffer), 0);
+              combinedArray.set(headerBytes, headerLength.byteLength);
+              combinedArray.set(new Uint8Array(emptyAudio.buffer), headerLength.byteLength + headerBytes.byteLength);
+
+              websocket.send(combinedArray.buffer);
+            }
+          };
+
+          const sendAudioChunk = (audioData) => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+              log.error('WebSocket not ready, readyState:', ws?.readyState);
+              return;
+            }
+
+            const header = JSON.stringify({
+              type: 'audio_chunk',
+              timestamp: Date.now() / 1000,
+              language: language
+            });
+
+            const headerBytes = new TextEncoder().encode(header);
+            const headerLength = new Uint32Array([headerBytes.length]);
+
+            const int16Audio = new Int16Array(audioData.length);
+            for (let i = 0; i < audioData.length; i++) {
+              int16Audio[i] = Math.max(-32768, Math.min(32767, audioData[i] * 32768));
+            }
+
+            const combinedArray = new Uint8Array(
+              headerLength.byteLength + headerBytes.byteLength + int16Audio.byteLength
+            );
+
+            combinedArray.set(new Uint8Array(headerLength.buffer), 0);
+            combinedArray.set(headerBytes, headerLength.byteLength);
+            combinedArray.set(new Uint8Array(int16Audio.buffer), headerLength.byteLength + headerBytes.byteLength);
+
+            ws.send(combinedArray.buffer);
+
+            if (!window.audioChunkCount) window.audioChunkCount = 0;
+            window.audioChunkCount++;
+
+            if (window.audioChunkCount % 100 === 0) {
+              log.debug('Audio chunks sent:', window.audioChunkCount);
+            }
+          };
+
+          const startAudioCapture = async () => {
+            try {
+              log.info('Requesting microphone access...');
+
+              const stream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  channelCount: 1,
+                  echoCancellation: true,
+                  noiseSuppression: true
+                }
+              });
+
+              log.info('Microphone access granted');
+              streamRef.current = stream;
+              audioContextRef.current = new AudioContext();
+              const source = audioContextRef.current.createMediaStreamSource(stream);
+
+              const inputSampleRate = audioContextRef.current.sampleRate;
+              log.info('Audio input sample rate:', inputSampleRate, 'Hz');
+
+              const processor = audioContextRef.current.createScriptProcessor(4096, 1, 1);
+              processorRef.current = processor;
+
+              let buffer = [];
+              const TARGET_SAMPLE_RATE = 16000;
+              const CHUNK_SIZE = 3840;
+              let processCount = 0;
+
+              const resample = (inputBuffer, inputRate, outputRate) => {
+                const ratio = inputRate / outputRate;
+                const outputLength = Math.floor(inputBuffer.length / ratio);
+                const output = new Float32Array(outputLength);
+
+                for (let i = 0; i < outputLength; i++) {
+                  const srcIndex = i * ratio;
+                  const srcIndexInt = Math.floor(srcIndex);
+                  const frac = srcIndex - srcIndexInt;
+
+                  if (srcIndexInt + 1 < inputBuffer.length) {
+                    output[i] = inputBuffer[srcIndexInt] * (1 - frac) +
+                               inputBuffer[srcIndexInt + 1] * frac;
+                  } else {
+                    output[i] = inputBuffer[srcIndexInt];
+                  }
+                }
+
+                return output;
+              };
+
+              processor.onaudioprocess = (e) => {
+                processCount++;
+
+                if (processCount % 100 === 0) {
+                  log.debug('Audio process calls:', processCount, 'sessionActive:', sessionActiveRef.current, 'recording:', recordingRef.current);
+                }
+
+                const inputData = e.inputBuffer.getChannelData(0);
+
+                let processedData;
+                if (inputSampleRate !== TARGET_SAMPLE_RATE) {
+                  processedData = resample(inputData, inputSampleRate, TARGET_SAMPLE_RATE);
+                } else {
+                  processedData = inputData;
+                }
+
+                if (recordingVoiceRef.current) {
+                  voiceSampleBufferRef.current.push(...processedData);
+                }
+
+                if (!sessionActiveRef.current || !recordingRef.current) {
+                  return;
+                }
+
+                buffer.push(...processedData);
+
+                while (buffer.length >= CHUNK_SIZE) {
+                  const chunk = buffer.slice(0, CHUNK_SIZE);
+                  sendAudioChunk(chunk);
+                  buffer = buffer.slice(CHUNK_SIZE);
+                }
+              };
+
+              source.connect(processor);
+              processor.connect(audioContextRef.current.destination);
+
+              setRecording(true);
+              log.info('Audio system ready');
+
+            } catch (error) {
+              log.error('Microphone error:', error);
+              showBanner(`Microphone error: ${error.message}`, 'error');
+            }
+          };
+
+          const stopAudioCapture = () => {
+            if (processorRef.current) {
+              processorRef.current.disconnect();
+              processorRef.current = null;
+            }
+            if (audioContextRef.current) {
+              audioContextRef.current.close();
+              audioContextRef.current = null;
+            }
+            if (streamRef.current) {
+              streamRef.current.getTracks().forEach(track => track.stop());
+              streamRef.current = null;
+            }
+            setRecording(false);
+          };
+
+          // 修改：打开 Modal 而不是直接开始
+          const handleBeginSession = () => {
+            log.info('Begin session clicked');
+
+            if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+              showBanner('WebSocket not connected. Please refresh.', 'error');
+              return;
+            }
+
+            // 初始化 Modal 状态
+            setModalSummary(true);
+            setModalSpeaker(selectedSpeaker);
+            setModalLanguage(language);
+            setModalContext('');
+            setShowBeginModal(true);
+          };
+
+          // 新增：实际发送 begin_session 请求
+          const confirmBeginSession = () => {
+            const message = {
+              type: 'begin_session',
+              summary: modalSummary,
+              timestamp: Date.now() / 1000
+            };
+
+            if (modalSpeaker) {
+              message.speaker = modalSpeaker;
+            }
+
+            if (modalContext.trim()) {
+              message.context = modalContext.trim();
+            }
+
+            // 更新主界面的选择
+            setSelectedSpeaker(modalSpeaker);
+            setLanguage(modalLanguage);
+
+            log.info('Sending begin_session', {
+              summary: modalSummary,
+              speaker: modalSpeaker,
+              language: modalLanguage,
+              contextLength: modalContext.trim().length
+            });
+
+            sendMessage(ws, message);
+
+            setTranscripts([]);
+            setSummaries([]);
+            window.audioChunkCount = 0;
+
+            setShowBeginModal(false);
+
+            if (!recording) {
+              startAudioCapture();
+            }
+          };
+
+          const handleResumeSession = () => {
+            sendMessage(ws, {
+              type: 'resume_session',
+              timestamp: Date.now() / 1000
+            });
+
+            setTranscripts([]);
+            setSummaries([]);
+
+            if (!recording) {
+              startAudioCapture();
+            }
+          };
+
+          const handleEndSession = () => {
+            sendMessage(ws, {
+              type: 'end_session',
+              timestamp: Date.now() / 1000
+            });
+            stopAudioCapture();
+          };
+
+          const handleQuestionHint = async () => {
+            if (!sessionActive) {
+              showBanner('Please start a session first', 'warning');
+              return;
+            }
+
+            log.info('Question Hint requested');
+
+            const silence = new Float32Array(16000).fill(0);
+            const chunkSize = 3840;
+
+            for (let i = 0; i < silence.length; i += chunkSize) {
+              const chunk = silence.slice(i, i + chunkSize);
+              sendAudioChunk(chunk);
+            }
+
+            sendMessage(ws, { type: 'question_hint' });
+          };
+
+          const handleRecordVoiceSample = async () => {
+            if (!recordingVoice) {
+              voiceSampleBufferRef.current = [];
+              setVoiceRecordDuration(0);
+              setRecordingVoice(true);
+
+              if (!recording) {
+                await startAudioCapture();
+              }
+
+              voiceRecordIntervalRef.current = setInterval(() => {
+                setVoiceRecordDuration(prev => prev + 1);
+              }, 1000);
+
+              voiceRecordTimeoutRef.current = setTimeout(() => {
+                handleStopRecording();
+              }, 20000);
+
+              log.info('Voice sample recording started');
+            }
+          };
+
+          const handleStopRecording = () => {
+            if (!recordingVoice) return;
+
+            if (voiceRecordIntervalRef.current) {
+              clearInterval(voiceRecordIntervalRef.current);
+              voiceRecordIntervalRef.current = null;
+            }
+            if (voiceRecordTimeoutRef.current) {
+              clearTimeout(voiceRecordTimeoutRef.current);
+              voiceRecordTimeoutRef.current = null;
+            }
+
+            setRecordingVoice(false);
+            setVoiceRecordDuration(0);
+
+            const samples = new Float32Array(voiceSampleBufferRef.current);
+            setVoiceSample(samples);
+
+            log.info('Voice sample recording stopped, samples:', samples.length);
+          };
+
+          const handleUploadVoiceSample = () => {
+            if (voiceSample) {
+              const minSamples = 16000;
+              if (voiceSample.length < minSamples) {
+                showBanner(`Voice sample too short! Need at least 1 second (got ${(voiceSample.length / 16000).toFixed(1)}s)`, 'warning');
+                return;
+              }
+
+              const header = JSON.stringify({
+                type: 'add_voicesample_by_audio',
+                timestamp: Date.now() / 1000
+              });
+
+              const headerBytes = new TextEncoder().encode(header);
+              const headerLength = new Uint32Array([headerBytes.length]);
+
+              const int16Audio = new Int16Array(voiceSample.length);
+              for (let i = 0; i < voiceSample.length; i++) {
+                int16Audio[i] = Math.max(-32768, Math.min(32767, voiceSample[i] * 32768));
+              }
+
+              const combinedArray = new Uint8Array(
+                headerLength.byteLength + headerBytes.byteLength + int16Audio.byteLength
+              );
+
+              combinedArray.set(new Uint8Array(headerLength.buffer), 0);
+              combinedArray.set(headerBytes, headerLength.byteLength);
+              combinedArray.set(new Uint8Array(int16Audio.buffer), headerLength.byteLength + headerBytes.byteLength);
+
+              log.info('Uploading voice sample, size:', combinedArray.byteLength, 'samples:', voiceSample.length);
+              ws.send(combinedArray.buffer);
+
+              setVoiceSample(null);
+            }
+          };
+
+          const handleDiscardVoiceSample = () => {
+            if (recordingVoice) {
+              handleStopRecording();
+            }
+
+            setVoiceSample(null);
+            voiceSampleBufferRef.current = [];
+            log.info('Voice sample discarded');
+          };
+
+          const handleSaveSpeaker = () => {
+            setShowSaveDialog(true);
+          };
+
+          const confirmSaveSpeaker = () => {
+            if (speakerAlias.trim()) {
+              sendMessage(ws, {
+                type: 'save_voiceprint',
+                alias: speakerAlias.trim(),
+                timestamp: Date.now() / 1000
+              });
+              setSpeakerAlias('');
+              setShowSaveDialog(false);
+            }
+          };
+
+          const handleAddSample = (index) => {
+            sendMessage(ws, {
+              type: 'add_voicesample_by_index',
+              audio_index: index,
+              timestamp: Date.now() / 1000
+            });
+            showBanner('Sample added from transcript', 'success');
+          };
+
+          return (
+            <div className="h-screen flex flex-col bg-gray-900 text-white">
+              {banner && (
+                <div
+                  className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-lg shadow-lg border border-white/10 transition-opacity duration-300 ${bannerStyles[banner.type] || bannerStyles.info}`}
+                  role="status"
+                >
+                  <span className="block text-sm font-medium">{banner.message}</span>
+                </div>
+              )}
+              <div className="bg-gray-800 p-4 border-b border-gray-700">
+                <div className="flex items-center justify-between mb-4">
+                  <h1 className="text-2xl font-bold">Live Caption System</h1>
+                  <div className="flex items-center gap-2">
+                    <div className={`w-3 h-3 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}></div>
+                    <span className="text-sm">{connected ? 'Connected' : 'Disconnected'}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {canResume ? (
+                    <button
+                      onClick={handleResumeSession}
+                      disabled={!connected || sessionActive}
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                    >
+                      Resume Session ({resumeSessionId})
+                    </button>
+                  ) : (
+                    <button
+                      onClick={handleBeginSession}
+                      disabled={!connected || sessionActive}
+                      className="px-4 py-2 bg-green-600 hover:bg-green-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                    >
+                      Begin Session
+                    </button>
+                  )}
+
+                  <button
+                    onClick={handleEndSession}
+                    disabled={!sessionActive}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                  >
+                    End Session
+                  </button>
+
+                  <button
+                    onClick={handleQuestionHint}
+                    disabled={!sessionActive}
+                    className="px-4 py-2 bg-yellow-600 hover:bg-yellow-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                  >
+                    Question Hint
+                  </button>
+
+                  {!recordingVoice && !voiceSample && (
+                    <button
+                      onClick={handleRecordVoiceSample}
+                      disabled={!connected}
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition flex items-center gap-2"
+                    >
+                      <Mic size={16} />
+                      Record Voice Sample
+                    </button>
+                  )}
+
+                  {recordingVoice && (
+                    <button
+                      onClick={handleStopRecording}
+                      className="px-4 py-2 bg-orange-600 hover:bg-orange-700 rounded font-medium transition flex items-center gap-2 animate-pulse"
+                    >
+                      <Square size={16} />
+                      Stop Recording ({voiceRecordDuration}s / 20s)
+                    </button>
+                  )}
+
+                  {voiceSample && (
+                    <>
+                      <button
+                        onClick={handleUploadVoiceSample}
+                        className="px-4 py-2 bg-green-600 hover:bg-green-700 rounded font-medium transition flex items-center gap-2"
+                      >
+                        <Upload size={16} />
+                        Upload
+                      </button>
+                      <button
+                        onClick={handleDiscardVoiceSample}
+                        className="px-4 py-2 bg-gray-600 hover:bg-gray-700 rounded font-medium transition flex items-center gap-2"
+                      >
+                        <X size={16} />
+                        Discard
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    onClick={handleSaveSpeaker}
+                    disabled={!connected}
+                    className="px-4 py-2 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                  >
+                    Save Speaker
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 flex overflow-hidden">
+                <div className="flex-1 flex flex-col border-r border-gray-700">
+                  <div className="bg-gray-800 p-3 border-b border-gray-700">
+                    <h2 className="text-lg font-semibold">Transcripts</h2>
+                  </div>
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    {transcripts.map((t, idx) => (
+                      <div key={idx} className="bg-gray-800 rounded-lg p-3 border border-gray-700">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex-1">
+                            <div className="flex items-center gap-2 mb-1">
+                              <span className={`px-2 py-1 rounded text-xs font-semibold ${
+                                t.speaker === 'Major_Speaker' ? 'bg-blue-600' : 'bg-gray-600'
+                              }`}>
+                                {t.speaker === 'Major_Speaker' ? 'Major' : 'Other'}
+                              </span>
+                              <span className="text-xs text-gray-400">
+                                {new Date(t.timestamp * 1000).toLocaleTimeString()}
+                              </span>
+                              <span className="text-xs text-gray-400">
+                                Conf: {(t.confidence * 100).toFixed(0)}%
+                              </span>
+                            </div>
+                            <p className="text-white">{t.text}</p>
+                          </div>
+
+                          {t.confidence >= 0.6 && t.confidence <= 0.75 && (
+                            <button
+                              onClick={() => handleAddSample(t.index)}
+                              className="px-3 py-1 bg-yellow-600 hover:bg-yellow-700 rounded text-xs font-medium transition whitespace-nowrap"
+                            >
+                              Add as Sample?
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    <div ref={transcriptEndRef} />
+                  </div>
+                </div>
+
+                <div className="flex-1 flex flex-col">
+                  <div className="bg-gray-800 p-3 border-b border-gray-700">
+                    <h2 className="text-lg font-semibold">Summaries</h2>
+                  </div>
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    {summaries.map((s, idx) => (
+                      <div
+                        key={idx}
+                        className={`rounded-lg p-4 border ${
+                          s.type === 'question_hint'
+                            ? 'bg-green-800 border-green-700'
+                            : 'bg-gray-800 border-gray-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 mb-2">
+                          <span className={`px-2 py-1 rounded text-xs font-semibold ${
+                            s.type === 'question_hint'
+                              ? 'bg-green-600'
+                              : 'bg-purple-600'
+                          }`}>
+                            {s.type === 'question_hint' ? 'Question Hint' : `Summary ${s.index + 1}`}
+                          </span>
+                          {s.type !== 'question_hint' && (
+                            <span className="text-xs text-gray-400">
+                              {s.sentence_count} sentences
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-gray-200 leading-relaxed whitespace-pre-line">
+                          {s.type === 'question_hint' ? s.content : s.summary}
+                        </p>
+                      </div>
+                    ))}
+                    <div ref={summaryEndRef} />
+                  </div>
+                </div>
+              </div>
+
+              {/* Begin Session Modal */}
+              {showBeginModal && (
+                <div className="fixed inset-0 bg-black bg-opacity-70 flex items-center justify-center z-50 p-4">
+                  <div className="bg-gray-800 rounded-lg w-full max-w-3xl border border-gray-700 max-h-[90vh] overflow-y-auto">
+                    <div className="p-6">
+                      <h2 className="text-2xl font-bold mb-6">Configure New Session</h2>
+
+                      <div className="space-y-5">
+                        {/* Lecture Context */}
+                        <div>
+                          <label className="block text-sm font-semibold mb-2">
+                            Lecture Background / Context
+                            <span className="text-gray-400 font-normal ml-2">
+                              ({modalContext.length} characters)
+                            </span>
+                          </label>
+                          <textarea
+                            value={modalContext}
+                            onChange={(e) => setModalContext(e.target.value)}
+                            placeholder="Optional: Describe the lecture domain, title, outline, or key topics to improve AI accuracy.&#10;&#10;Example:&#10;Course: Introduction to Machine Learning&#10;Topic: Neural Networks - Backpropagation Algorithm&#10;Outline: 1. Forward pass, 2. Loss calculation, 3. Gradient descent, 4. Chain rule application"
+                            className="w-full h-48 px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white resize-none focus:outline-none focus:border-blue-500"
+                          />
+                          <p className="text-xs text-gray-400 mt-1">
+                            This context helps AI better understand topic boundaries, generate accurate summaries, and answer questions.
+                          </p>
+                        </div>
+
+                        {/* Speaker Selection */}
+                        <div>
+                          <label className="block text-sm font-semibold mb-2">Speaker</label>
+                          <select
+                            value={modalSpeaker}
+                            onChange={(e) => setModalSpeaker(e.target.value)}
+                            className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="">New Speaker (No Verification)</option>
+                            {speakers.map(s => (
+                              <option key={s.speaker_id} value={s.alias || s.speaker_id}>
+                                {s.alias || s.speaker_id} ({s.sample_count} samples)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Language Selection */}
+                        <div>
+                          <label className="block text-sm font-semibold mb-2">Language</label>
+                          <select
+                            value={modalLanguage}
+                            onChange={(e) => setModalLanguage(e.target.value)}
+                            className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded text-white focus:outline-none focus:border-blue-500"
+                          >
+                            <option value="auto">Auto Detect</option>
+                            <option value="zh">Chinese (中文)</option>
+                            <option value="en">English</option>
+                            <option value="yue">Cantonese (粤语)</option>
+                            <option value="ja">Japanese (日本語)</option>
+                          </select>
+                        </div>
+
+                        {/* Summary Toggle */}
+                        <div>
+                          <label className="flex items-center gap-3 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={modalSummary}
+                              onChange={(e) => setModalSummary(e.target.checked)}
+                              className="w-5 h-5 rounded bg-gray-700 border-gray-600 cursor-pointer"
+                            />
+                            <span className="text-sm font-semibold">Enable AI Summary</span>
+                          </label>
+                          <p className="text-xs text-gray-400 mt-1 ml-8">
+                            Automatically generate paragraph summaries and enable question hints
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Action Buttons */}
+                      <div className="flex gap-3 justify-end mt-8">
+                        <button
+                          onClick={() => setShowBeginModal(false)}
+                          className="px-6 py-2 bg-gray-600 hover:bg-gray-700 rounded font-medium transition"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          onClick={confirmBeginSession}
+                          className="px-6 py-2 bg-green-600 hover:bg-green-700 rounded font-medium transition"
+                        >
+                          Start Session
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Save Speaker Dialog */}
+              {showSaveDialog && (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                  <div className="bg-gray-800 rounded-lg p-6 w-96 border border-gray-700">
+                    <h3 className="text-xl font-bold mb-4">Save Speaker</h3>
+                    <input
+                      type="text"
+                      value={speakerAlias}
+                      onChange={(e) => setSpeakerAlias(e.target.value)}
+                      placeholder="Enter speaker name"
+                      className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded mb-4 text-white"
+                      autoFocus
+                    />
+                    <div className="flex gap-2 justify-end">
+                      <button
+                        onClick={() => {
+                          setShowSaveDialog(false);
+                          setSpeakerAlias('');
+                        }}
+                        className="px-4 py-2 bg-gray-600 hover:bg-gray-700 rounded font-medium transition"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={confirmSaveSpeaker}
+                        disabled={!speakerAlias.trim()}
+                        className="px-4 py-2 bg-green-600 hover:bg-green-700 disabled:bg-gray-600 disabled:cursor-not-allowed rounded font-medium transition"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        };
+
+        ReactDOM.render(<LiveCaptionClient />, document.getElementById('root'));
+    </script>
+</body>
+</html>
