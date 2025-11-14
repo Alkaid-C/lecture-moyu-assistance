@@ -175,6 +175,38 @@ class PathConfig:
 
 
 @dataclass
+class PrivacyConfig:
+    """Privacy and data retention configuration.
+
+    Controls what data is persisted to disk during lecture sessions. This allows
+    users to balance privacy concerns with the need for session records and review
+    capabilities. Summaries and question hints are always stored regardless of
+    these settings, as they contain abstracted information rather than verbatim content.
+
+    Attributes:
+        store_audio_files: Whether to save original audio recordings (.wav files)
+            to the session_history/{session_id}/audio/ directory. When disabled,
+            audio is processed in memory only and discarded after transcription.
+            Disabling this prevents reconstruction of original speech but may
+            hinder debugging and quality verification (default: False).
+        store_transcription: Whether to save word-by-word transcription text
+            to the session_history/{session_id}/text/transcript.txt file. When
+            disabled, only AI-generated summaries and question hints are saved.
+            Disabling this provides privacy while retaining high-level lecture
+            content for review (default: True).
+
+    Note:
+        The following files are ALWAYS stored regardless of these settings:
+        - context.txt: Lecture background/context provided by user
+        - summary.txt: AI-generated paragraph summaries
+        - Question hints: AI-generated hints for unexpected questions
+        - perf.txt: Performance statistics (non-sensitive metadata)
+    """
+    store_audio_files: bool = False
+    store_transcription: bool = True
+
+
+@dataclass
 class AudioConfig:
     """Audio processing configuration.
 
@@ -263,6 +295,7 @@ ASR_CFG = ASRConfig()
 SPEAKER_CFG = SpeakerConfig()
 AI_CFG = AIConfig()
 PATH_CFG = PathConfig()
+PRIVACY_CFG = PrivacyConfig()
 AUDIO_CFG = AudioConfig()
 VAD_CFG = VADConfig()
 

@@ -41,7 +41,7 @@ import soundfile as sf
 from fastapi import WebSocket
 
 from config import (
-    PATH_CFG, AUDIO_CFG, SAMPLE_RATE, NOISE_THRESHOLD,
+    PATH_CFG, PRIVACY_CFG, AUDIO_CFG, SAMPLE_RATE, NOISE_THRESHOLD,
     ORPHAN_TIMEOUT_SECONDS, log_info, log_warning, log_error
 )
 from asr import VADProcessor, transcribe_audio
@@ -390,9 +390,9 @@ class ClientSession:
 
         audio_index = self.asr_index_counter
         self.asr_index_counter += 1
-        
+
         audio_path = None
-        if self.session_folder:
+        if self.session_folder and PRIVACY_CFG.store_audio_files:
             audio_path = os.path.join(self.session_folder, "audio", f"{audio_index}.wav")
 
         result = await asyncio.to_thread(
@@ -501,7 +501,7 @@ class ClientSession:
             )
             speaker_time = time.time() - speaker_start
 
-            if self.session_folder and text:
+            if self.session_folder and text and PRIVACY_CFG.store_transcription:
                 transcript_path = os.path.join(self.session_folder, "text", "transcript.txt")
                 try:
                     with open(transcript_path, 'a', encoding='utf-8') as f:
